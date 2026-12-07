@@ -1,11 +1,6 @@
-"""Media Downloader: видео/аудио с YouTube, TikTok, VK и др. сайтов (yt-dlp)
-+ скачивание торрентов (magnet-ссылки и .torrent-файлы, libtorrent).
+"""Media Downloader Studio: загрузки, торренты и конвертация локальных медиа.
 
-Запуск:  python yt_downloader.py  (или двойной клик по «Скачать (GUI).bat»)
-Зависимости:
-    pip install yt-dlp libtorrent
-    ffmpeg в PATH (нужен для конвертации аудио и склейки видео)
-    Node.js или Deno в PATH (JS-рантайм для YouTube)
+Запуск из исходников и повторная сборка описаны в README.md.
 """
 
 import json
@@ -21,6 +16,11 @@ import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 import yt_dlp
+from pathlib import Path
+from converter_ui import Converter
+from metadata_ui import MetadataPanel
+from studio_runtime import install, write_json
+from studio_shell import Shell
 
 # в portable-exe настройки и журнал храним рядом с самим exe, а не во временной папке
 APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
@@ -31,7 +31,7 @@ if getattr(sys, "frozen", False):
     os.environ["PATH"] = sys._MEIPASS + os.pathsep + os.environ.get("PATH", "")
 DEFAULT_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
 SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
-WINDOW_TITLE = "Media Downloader"
+WINDOW_TITLE = "Media Downloader Studio"
 
 # высота -> ограничение в format-строке yt-dlp (None = без ограничения)
 VIDEO_QUALITIES = {"Лучшее": None, "2160p (4K)": 2160, "1440p": 1440,
@@ -40,20 +40,11 @@ AUDIO_FORMATS = ("mp3", "m4a", "opus", "wav", "flac")
 AUDIO_QUALITY = {"mp3": "192"}  # остальным форматам — максимум ("0")
 BROWSER_CHOICES = ("chrome", "brave", "edge", "firefox", "opera", "vivaldi")
 
-# ---------- тёмная тема ----------
-
-BG = "#16171c"        # фон окна
-SURFACE = "#1e2026"   # панели, вкладки
-FIELD = "#26282f"     # поля ввода, кнопки-призраки
-FIELD_HOVER = "#2f313a"
-BORDER = "#34363f"
-TEXT = "#eceef2"
-MUTED = "#a0a3ad"
-ACCENT = "#e5484d"       # красный акцент (кнопка «Скачать», прогресс)
-ACCENT_HOVER = "#f0595e"
-SUCCESS = "#30c46f"
-DANGER = "#ff7076"
-BUSY = "#d5d8de"         # нейтральный цвет статуса «в процессе»
+BG, SURFACE, FIELD = "#F2F4F8", "#FFFFFF", "#E5EBF3"
+FIELD_HOVER, BORDER = "#D8E3F2", "#B9C6D9"
+TEXT, MUTED = "#172238", "#53637A"
+ACCENT, ACCENT_HOVER = "#3155BE", "#3B62D3"
+SUCCESS, DANGER, BUSY = "#087755", "#AB3545", "#26469A"
 
 FONT_FAMILY = "Segoe UI"
 
@@ -127,55 +118,11 @@ def fmt_time(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def run_torrent(source: str, is_magnet: bool, outdir: str,
-                cancel: threading.Event, report) -> str:
-    """Скачать .torrent или magnet-ссылку в outdir.
-
-    report(pct, msg) вызывается примерно раз в секунду.
-    Возвращает путь к скачанному файлу/папке; при отмене бросает TorrentCancelled.
-    """
-    import libtorrent as lt
-
-    ses = lt.session()
-    try:
-        if is_magnet:
-            atp = lt.parse_magnet_uri(source)
-        else:
-            atp = lt.add_torrent_params()
-            atp.ti = lt.torrent_info(source)
-        atp.save_path = outdir
-        handle = ses.add_torrent(atp)
-        handle.set_flags(lt.torrent_flags.auto_managed)
-
-        start = time.time()
-        while True:
-            if cancel.is_set():
-                ses.remove_torrent(handle)
-                raise TorrentCancelled()
-            st = handle.status()
-            if st.is_seeding:
-                return os.path.join(outdir, st.name)
-            if st.state == lt.torrent_status.downloading_metadata \
-                    and time.time() - start > 240:
-                raise RuntimeError(
-                    "Пиры не найдены за 4 минуты: magnet «мёртв», сидов нет.")
-
-            total, done, rate = st.total_wanted or 0, st.total_wanted_done or 0, \
-                st.download_payload_rate
-            name = st.name or "торрент"
-            if st.state == lt.torrent_status.downloading_metadata:
-                pct = 0.0
-                msg = f"{name} — получение метаданных (пиры: {st.num_peers})"
-            else:
-                pct = done / total * 100 if total else 0.0
-                msg = (f"{name} — {fmt_size(done)} из {fmt_size(total)} • "
-                       f"{fmt_size(rate)}/с • пиры: {st.num_peers}")
-                if rate > 0 and total:
-                    msg += f" • ~{fmt_time((total - done) / rate)}"
-            report(pct, msg)
-            time.sleep(1)
-    finally:
-        del ses  # останавливает фоновые потоки сессии
+def run_torrent(source, is_magnet, outdir, cancel, report):
+    from mediadownloader_speed import run_torrent as download_torrent
+    return download_torrent(source, is_magnet, outdir, cancel, report,
+                            state_path=Path(APP_DIR) / "torrent-dht.state", cancelled=TorrentCancelled,
+                            fmt_size=fmt_size, fmt_time=fmt_time)
 
 
 # ---------- настройки (запоминаем между запусками) ----------
@@ -191,8 +138,7 @@ def load_settings() -> dict:
 
 def save_settings(data: dict) -> None:
     try:
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=1)
+        write_json(SETTINGS_FILE, data)
     except OSError:
         pass
 
@@ -219,23 +165,46 @@ class DownloaderApp:
         self.settings = load_settings()
 
         root.title(WINDOW_TITLE)
-        root.resizable(False, False)
+        root.resizable(True, True)
         root.configure(background=BG)
         self._apply_theme()
 
-        notebook = ttk.Notebook(root, style="TNotebook")
-        notebook.pack(fill="both", expand=True, padx=14, pady=(10, 14))
-        self.notebook = notebook
-        self.media_tab = ttk.Frame(notebook, style="TFrame", padding=(14, 12))
-        self.torrent_tab = ttk.Frame(notebook, style="TFrame", padding=(14, 12))
+        self.shell = Shell(root)
+        self.notebook = self.shell.notebook
+        self.convert_tab, self.media_tab, self.torrent_tab, self.meta_tab = [ttk.Frame(self.notebook) for _ in range(4)]
+        self.converter = Converter(self.convert_tab, self.settings, DEFAULT_DIR, save_settings)
         self._build_media_tab(self.media_tab)
         self._build_torrent_tab(self.torrent_tab)
-        notebook.add(self.media_tab, text="  Видео / Аудио  ")
-        notebook.add(self.torrent_tab, text="  Торренты  ")
+        self.metadata = MetadataPanel(self.meta_tab)
+        for page, title in ((self.convert_tab, "Конвертер"), (self.media_tab, "Загрузки"),
+                            (self.torrent_tab, "Торренты"), (self.meta_tab, "Метаданные")):
+            self.notebook.add(page, text=title)
+        self.shell.show(0)
+        root.protocol("WM_DELETE_WINDOW", self.close)
 
         self.root.after(100, self.poll_queue)
         self.root.after(300, self._autofill_from_clipboard)
         self.root.bind("<FocusIn>", self._on_focus_in)
+
+    def close(self):
+        if self.metadata.busy:
+            messagebox.showinfo(WINDOW_TITLE, "Дождитесь окончания записи метаданных.", parent=self.root)
+            return
+        if self.converter.busy or self.tbusy or self.busy:
+            if not messagebox.askyesno(WINDOW_TITLE, "Остановить текущие задания и закрыть приложение?", parent=self.root):
+                return
+            self.converter.stop()
+            self.torrent_cancel.set()
+            self.root.withdraw()
+            self._wait_for_close()
+        else:
+            self.root.destroy()
+
+    def _wait_for_close(self):
+        if self.converter.busy or self.tbusy:
+            self.root.after(120, self._wait_for_close)
+        else:
+            self.root.destroy()
 
     # ---------- тема ----------
 
@@ -297,7 +266,7 @@ class DownloaderApp:
                         lightcolor=FIELD, darkcolor=FIELD, borderwidth=0,
                         padding=5)
         style.map("TCombobox",
-                  fieldbackground=[("disabled", "#1a1b20"), ("readonly", FIELD)],
+                  fieldbackground=[("disabled", "#EFF1F5"), ("readonly", FIELD)],
                   foreground=[("disabled", MUTED), ("readonly", TEXT)],
                   arrowcolor=[("disabled", MUTED), ("readonly", TEXT)],
                   background=[("active", FIELD_HOVER)])
@@ -325,10 +294,10 @@ class DownloaderApp:
         main.columnconfigure(0, weight=1)
         s = self.settings
 
-        ttk.Label(main, text="ССЫЛКА НА ВИДЕО ИЛИ АУДИО (YOUTUBE, TIKTOK, VK, INSTAGRAM, X…)",
+        ttk.Label(main, text="Ссылка на видео или аудио",
                   style="Section.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
         self.url_var = tk.StringVar()
-        self.url_entry = make_entry(main, 68, textvariable=self.url_var)
+        self.url_entry = make_entry(main, 34, textvariable=self.url_var)
         self.url_entry.grid(row=1, column=0, sticky="we", pady=(5, 12), ipady=7)
         ttk.Button(main, text="Вставить", style="Ghost.TButton",
                    command=self.paste_clipboard, cursor="hand2") \
@@ -377,7 +346,7 @@ class DownloaderApp:
         ttk.Label(main, text="КУДА СОХРАНЯТЬ", style="Section.TLabel") \
             .grid(row=4, column=0, columnspan=2, sticky="w")
         self.dir_var = tk.StringVar(value=s.get("dir", DEFAULT_DIR))
-        self.dir_entry = make_entry(main, 62, textvariable=self.dir_var)
+        self.dir_entry = make_entry(main, 34, textvariable=self.dir_var)
         self.dir_entry.grid(row=5, column=0, sticky="we", pady=(5, 16), ipady=7)
         folder_btns = ttk.Frame(main, style="TFrame")
         folder_btns.grid(row=5, column=1, sticky="e", padx=(10, 0), pady=(5, 16))
@@ -532,10 +501,10 @@ class DownloaderApp:
         main.columnconfigure(0, weight=1)
         s = self.settings
 
-        ttk.Label(main, text="MAGNET-ССЫЛКА ИЛИ ПУТЬ К .TORRENT-ФАЙЛУ",
+        ttk.Label(main, text="Magnet-ссылка или файл .torrent",
                   style="Section.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
         self.torrent_var = tk.StringVar()
-        self.torrent_entry = make_entry(main, 68, textvariable=self.torrent_var)
+        self.torrent_entry = make_entry(main, 34, textvariable=self.torrent_var)
         self.torrent_entry.grid(row=1, column=0, sticky="we", pady=(5, 16), ipady=7)
         ttk.Button(main, text="Выбрать .torrent…", style="Ghost.TButton",
                    command=self.pick_torrent_file, cursor="hand2") \
@@ -546,7 +515,7 @@ class DownloaderApp:
         ttk.Label(main, text="КУДА СОХРАНЯТЬ", style="Section.TLabel") \
             .grid(row=2, column=0, columnspan=2, sticky="w")
         self.tdir_var = tk.StringVar(value=s.get("tdir", DEFAULT_DIR))
-        self.tdir_entry = make_entry(main, 62, textvariable=self.tdir_var)
+        self.tdir_entry = make_entry(main, 34, textvariable=self.tdir_var)
         self.tdir_entry.grid(row=3, column=0, sticky="we", pady=(5, 16), ipady=7)
         tbtns = ttk.Frame(main, style="TFrame")
         tbtns.grid(row=3, column=1, sticky="e", padx=(10, 0), pady=(5, 16))
@@ -825,27 +794,61 @@ def _log_crash(text: str) -> None:
 
 
 def finalize_window(root: tk.Tk) -> None:
-    """Задать окну фиксированную ширину (поля растянутся) и отцентровать."""
     root.update_idletasks()
-    w = max(1120, root.winfo_reqwidth() + 40)
-    h = root.winfo_reqheight()
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-    root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+    w = min(1120, sw - 30)
+    h = min(max(690, root.winfo_reqheight() + 8), sh - 80)
+    root.minsize(min(890, w), min(595, h))
+    root.geometry(f"{w}x{h}+{max(0,(sw-w)//2)}+{max(0,(sh-h)//3)}")
+
+
+def create_root():
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        # A relative lookup also works for user profiles with non-listable parents.
+        try:
+            relative = Path(os.path.relpath(bundle))
+        except ValueError:  # Working directory on another drive
+            relative = Path(bundle)
+        os.environ["TCL_LIBRARY"] = str(relative / "_tcl_data")
+        os.environ["TK_LIBRARY"] = str(relative / "_tk_data")
+    try:
+        return tk.Tk()
+    except tk.TclError as exc:
+        if not bundle or "init.tcl" not in str(exc):
+            raise
+        # Tcl can fail to normalize a full path when a parent cannot be listed.
+        # Use the same bundled libraries relative to their extraction directory.
+        os.chdir(bundle)
+        os.environ["TCL_LIBRARY"] = "_tcl_data"
+        os.environ["TK_LIBRARY"] = "_tk_data"
+        return tk.Tk()
 
 
 def main() -> None:
     root = None
     try:
-        root = tk.Tk()
+        files = [Path(arg).resolve() for arg in sys.argv[1:] if Path(arg).is_file()]
+        install()
+        root = create_root()
+        icon = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "studio.ico"
+        if icon.is_file():
+            try:
+                root.iconbitmap(str(icon.name if icon.parent == Path.cwd() else icon))
+            except tk.TclError:
+                pass
         root.report_callback_exception = lambda t, v, tb: _log_crash(
             "".join(traceback.format_exception(t, v, tb)))
-        DownloaderApp(root)
+        app = DownloaderApp(root)
+        if files:
+            extensions = {file.suffix.lower() for file in files}
+            if extensions <= {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".gif", ".tif", ".tiff", ".bmp", ".avif", ".ico"}:
+                app.converter.kind.set("Изображение")
+            elif extensions <= {".mp3", ".m4a", ".aac", ".opus", ".ogg", ".wav", ".flac", ".wma", ".aiff"}:
+                app.converter.kind.set("Аудио")
+            app.converter._configure_options()
+            app.converter.add_paths(files)
         finalize_window(root)
-        # вывести поверх всех, затем отпустить
-        root.attributes("-topmost", True)
-        root.lift()
-        root.focus_force()
-        root.after(400, lambda: root.attributes("-topmost", False))
         root.mainloop()
     except Exception:
         _log_crash(traceback.format_exc())
@@ -854,4 +857,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if "--mediadownloader-check" in sys.argv:
+        from contextlib import redirect_stdout, redirect_stderr
+        install()
+        index = sys.argv.index("--mediadownloader-check")
+        with open(sys.argv[index + 1], "w", encoding="utf-8", buffering=1) as log:
+            with redirect_stdout(log), redirect_stderr(log):
+                yt_dlp.main(sys.argv[index + 2:])
+    else:
+        main()
